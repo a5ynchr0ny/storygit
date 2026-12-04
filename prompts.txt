@@ -1,0 +1,107 @@
+项目开发草案：本地轻量级 Git 写作系统（StoryGit）
+面向单人长篇创作的本地优先（Local-First）Web 写作工具。底层使用标准 Git 管理正文与世界观设定的全局状态，上层屏蔽 Git 命令行心智负担，提供无感自动节点、中文字符级对比、事后开分支及可扩展的 LLM 钩子接口。
+
+一、 技术栈与轻量化原则
+为保证本地部署极简、Windows/macOS 跨平台无编译踩坑且方便接入大模型生态，采用单进程本地 Web 服务架构：
+
+
+- 后端： Python 3.12+ / FastAPI / Uvicorn
+- Git 引擎： 通过 asyncio.create_subprocess_exec 封装原生 git CLI（不依赖易在 Windows 编译失败的 pygit2），内置仓库级 asyncio.Lock 防止并发写锁冲突。
+- 前端： React + Vite + Tailwind CSS + CodeMirror 6（纯文本 Markdown 写作与大文件高性能渲染）+ diff-match-patch（中文字符/词级红绿修订视图）。
+- 运行方式： 开发态前后端分离；打包后由 FastAPI 直接托管前端静态产物，用户执行一条启动命令即可在 [http://127.0.0.1:8000](http://127.0.0.1:8000) 写作。
+二、 本地仓库目录规范（零数据绑定）
+软件直接读写本地普通文件夹，随时可用任意文本编辑器打开，不引入私有数据库或专有格式。
+
+Plaintext
+
+my-story-repo/
+├── .git/                    # 标准 Git 仓库
+├── .storygit/               # 本地配置（写入 .gitignore，不入库）
+│   └── config.json          # LLM API、Base URL、代理、自动节点阈值
+├── manifest.yaml            # 卷/章/场次编排顺序（调序不改正文，减少冲突）
+├── scenes/                  # 按“场次”拆分的 Markdown 正文（含 YAML Frontmatter）
+│   ├── s01_rainy_door.md
+│   └── s02_tax_office.md
+└── world/                   # 世界观设定（随 Git 分支同步切换状态）
+    ├── characters/          # 角色档案
+    ├── factions/            # 势力与组织
+    └── notes/               # 伏笔与时间线
+场景文件头部约定（Frontmatter）：
+
+YAML
+
+---id: s01_rainy_doortitle: 雨夜洗碗对峙status: draft        # draft | revised | lockedtags: [女一, 女二, 主线]---
+三、 核心功能模块设计
+1. 底层 Git 分支管理（隐藏工程术语）
+将 Git 操作映射为写作直觉，确保一切切分支操作永不因“工作区脏”而报错：
+
+底层机制前台交互实现约束main / branch主线 / 平行线（如 if/xxx）切换分支前，后端自动触发一次当前分支的静默 [auto] 提交，再执行 git checkout。stash灵感草稿箱 / 暂存区支持把当前未提交修改一键暂存并附带中文备注，列表化展示与恢复。archive/*软删除分支删除分支默认重命名为 archive/<原名>-<时间戳>，禁止直接执行不可逆的 git branch -D。
+2. 自动节点与历史整理引擎（Auto-Checkpoint）
+解决“手动 commit 打断心流”和“自动 commit 刷爆历史”的矛盾：
+
+
+- 实时落盘： 前端编辑防抖（Debounce 1.5 秒）自动调用 PUT /api/file 写入磁盘。
+- 静默自动节点（[auto]）： 满足以下任一条件时，后端自动执行 git add + git commit：
+1. 停笔触发： 距离上次落盘满 3 分钟且工作区有变更。
+  1. 字数阈值： 相对上次提交累计净变动大于等于 200 汉字。
+  2. 关键动作前： 切换分支、执行 AI 改写、关闭页面（beforeunload）前强制打卡。
+- 节点规范：
+  - 自动节点前缀 [auto]，默认信息格式：[auto] 14:32 (+240字/-35字) s01_rainy_door.md。
+  - 手动里程碑前缀 [milestone]，由用户输入标题（如“第一场对峙定稿”）。
+- 历史压缩（Squash）： 在时间线视图中支持折叠/隐藏 [auto] 节点；支持选中连续多个 [auto] 节点一键合并为单个 [milestone] 节点（git reset --soft <base> + git commit）。
+### 架构修订：将 3.2 自动节点升级为 Shadow Refs（隐藏引用影子链）
+
+为避免自动保存污染 `git log` 及引发历史重写冲突，废弃“直接向主分支频繁提交 `[auto]` 再手动 squash”的设计，改用 Git 隐藏引用机制：
+
+
+1. **主分支保持绝对干净**：`refs/heads/*` 仅存放用户手动触发的 `[milestone]` 节点，以及切换分支前若工作区有未保存内容时自动生成的单个 `[wip]` 节点（切回该分支后若顶端为 `[wip]`，下次保存里程碑时自动 `reset --soft HEAD~1` 吸收掉，不留冗余）。
+2. **后台静默快照写入 `refs/autosave/<branch>`**：
+- 触发条件不变（停笔 3 分钟或净变动 >= 200 字）。
+  - 后端使用临时文件设置 `GIT_INDEX_FILE`，依次执行 `git add -A` -> `git write-tree` -> 对比上一次快照树哈希（相同则跳过）-> `git commit-tree` -> `git update-ref refs/autosave/<branch> <new_commit>`。
+  - 禁止在此过程中修改当前 `HEAD` 或默认 `.git/index`。
+1. **新增与调整接口**：
+- `GET /api/git/autosaves?branch=<name>&limit=50`：读取 `refs/autosave/<branch>` 的快照历史，供前端“草稿回溯抽屉”展示及进入字符级 Diff 对比。
+  - `POST /api/git/autosaves/restore`：允许将指定快照的单个文件或整个工作区恢复到当前编辑器（不移动 `HEAD`）。
+  - 清理策略：提供配置项 `autosave_retention_days`（默认 14 天），服务启动时裁剪过期影子引用并交由 Git 自动 GC。
+
+3. LLM 扩展接口（插件化、异步、可降级）
+LLM 完全作为可选外挂运行，不配置 API Key 时所有写作与版本功能 100% 正常可用。
+
+
+- 统一适配层（BaseLLMProvider）：
+  - 兼容 OpenAI Chat Completions 协议（覆盖 OpenAI、DeepSeek、Ollama 本地模型及各类中转）与原生 Gemini API。
+  - 配置项支持 provider、api_key、base_url、model、proxy（HTTP/SOCKS5）、temperature。
+- 标准上下文打包器（Context Builder）： 自动将「当前场景正文 / 选中文本 + 指定范围内的 Git Diff + world/ 下命中的角色/设定卡」拼装成结构化上下文。
+- 内置三大扩展槽位（Hooks）：
+1. 异步节点摘要（不破坏 Commit Hash）： 生成节点后后台异步读取 Diff，让轻量模型总结一句中文人话摘要（如“删去交剑桥段，改为冷战对峙”），使用 git notes add 挂载到对应 Commit 上，避免 git commit --amend 修改哈希引发历史错乱。
+  1. 防吃书校验（Consistency Check）： 手动触发或定稿前调用，比对本场新增改动与 world/characters/ 设定，输出潜在逻辑/人设冲突提示。
+  2. 自定义 Prompt 动作注册表： 读取 .storygit/prompts/*.yaml，在编辑器侧边栏自动生成快捷按钮（例如“白描/去油诊断”“对话动作填充”），通过 SSE 流式返回结果，绝不直接覆盖正文，仅提供“复制”或“进入对比视图采纳”。
+4. 关键补充机制（写作场景刚需）
+以下四项为真实写作中的高频痛点，建议直接纳入首期或二期实现：
+- 事后开分支（Retroactive Branching）： 写跑偏后无需提前建分支。允许在时间线上选中某个历史节点，点击“将之后的改动剥离为新平行线”——后端自动在当前 HEAD 创建 if/<name> 分支，将原分支硬回滚到该历史节点，再切到新分支，实现无痛止损。
+- 中文字符级 Diff 与单场景摘取（Scene Cherry-Pick）： 放弃原生按行 Diff。后端返回任意两版本（或跨分支同名文件）的纯文本，前端用 diff-match-patch 渲染成类似 Word 修订模式的红绿划痕；支持在对比视图中按段落勾选采纳，把废线里的好桥段精准摘回主线。
+- Windows 与中文路径防坑配置： 初始化仓库时强制写入本地 Git 配置：
+  - core.quotepath false（防止中文文件名被转义成八进制乱码）
+  - i18n.commitencoding utf-8 & i18n.logoutputencoding utf-8
+  - core.autocrlf false（统一 LF 换行，防止无意义全文件 Diff）
+- 极简写作体验保障： 内置实时中文字数统计（剔除 Markdown 语法与 Frontmatter）、专注模式（一键隐藏侧边栏）、单文件/按 manifest.yaml 顺序一键拼装导出为完整 .md 或 .txt。
+四、 核心 API 契约
+分组Method & Endpoint职责说明工作区GET /api/workspace/tree返回 manifest.yaml 排序后的场景树与 world/ 目录树GET /api/file?path=...读取指定文件正文与 FrontmatterPUT /api/file保存文件，同时更新后端变更字数计数器以供自动节点判断PUT /api/manifest/reorder更新场景顺序并写回 manifest.yamlGit 控制GET /api/git/status返回当前分支名、脏文件状态、距上次节点变动字数GET /api/git/graph?limit=100返回分支列表、DAG 节点拓扑及对应 git notes 摘要POST /api/git/branch新建分支 / 切换分支（切换前自动执行静默保存）POST /api/git/checkpoint触发手动 [milestone] 或静默 [auto] 提交POST /api/git/retro-branch传入 base_commit 与 new_branch，执行事后剥离分支POST /api/git/squash将指定区间内的连续 [auto] 节点压缩为单个里程碑GET /api/git/diff-content传入 ref_a、ref_b、path，返回双版本原文供前端算字符级 DiffLLM 扩展POST /api/llm/summarize/{commit}异步生成该提交的 Diff 摘要并写入 git notesPOST /api/llm/action执行预设或自定义 Prompt 动作，返回 text/event-stream 流式响应
+五、 分阶段实施路线（供 Agent 按步交付）
+Phase 1：最小可用闭环（MVP）
+- 搭建 FastAPI + GitService（含并发锁与 UTF-8/LF 自动配置）。
+- 实现目录树读取、Markdown 文件读写、manifest.yaml 场景排序。
+- 实现前端三栏布局（左：场景/设定树；中：CodeMirror 6 编辑器；右：分支切换与基础节点列表）。
+- 跑通“无报错安全切换分支”与手动保存里程碑节点。
+Phase 2：自动节点与核心差异化体验
+- 实现后端定时/字数双触发 [auto] 自动节点机制与节点折叠。
+- 接入 diff-match-patch 实现中文字符级红绿对比视图，支持跨分支按段采纳（Cherry-Pick）。
+- 实现可视化简化分支时间线（DAG）、历史压缩（Squash）与事后开分支（Retroactive Branching）。
+Phase 3：LLM 扩展层与导出打磨
+- 实现 BaseLLMProvider（兼容 OpenAI / Gemini 与代理配置）及设置面板。
+- 接入 git notes 异步节点摘要生成。
+- 实现 YAML 驱动的自定义 Prompt 侧边栏动作、世界观防吃书校验与整书一键导出。
+六、 给开发 Agent 的执行约束（可直接附在 Prompt 末尾）
+1. 优先完成 Phase 1 并确保可运行验证，附带 requirements.txt、前端构建脚本及一键启动说明，不要一次性铺开过多未测试代码。
+2. 所有 Git 命令封装在独立模块 backend/services/git_service.py 中，并编写单元测试覆盖中文文件名、脏工作区切分支、事后开分支三种边界情况。
+3. 前端 UI 保持克制、低干扰、纸质阅读感（默认支持浅色/暗色护眼主题），避免堆砌冗余按钮。

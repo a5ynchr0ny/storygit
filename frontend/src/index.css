@@ -1,0 +1,71 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+}
+
+/* Subtle paper-friendly scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 112, 102, 0.28);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 112, 102, 0.48);
+}
+
+/* CodeMirror 6 literary paper overrides */
+.cm-editor {
+  height: 100%;
+  outline: none !important;
+  background: transparent !important;
+}
+
+.cm-scroller {
+  overflow-y: auto;
+  font-family: "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+  line-height: 1.95;
+  padding: 2rem 0 8rem 0;
+}
+
+.cm-content {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 0 2.5rem !important;
+  caret-color: #8B5A2B;
+}
+
+.dark .cm-content {
+  caret-color: #C49A6C;
+}
+
+.cm-line {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.cm-selectionBackground {
+  background: rgba(180, 130, 70, 0.22) !important;
+}
+
+.dark .cm-selectionBackground {
+  background: rgba(196, 154, 108, 0.25) !important;
+}
